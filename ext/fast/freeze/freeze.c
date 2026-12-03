@@ -1,14 +1,27 @@
 #include <ruby.h>
+#include <ruby/ractor.h>
 #include <string.h>
 
 /*
- * How deep the walk goes on the C stack. A container nested deeper than this
- * is put aside and opened afterwards from the top, so a value of any depth is
- * frozen without the walk outgrowing the stack of the thread or fiber it runs
- * on. A level costs up to about 530 bytes of stack (measured on arm64, a Hash
- * reached through a key), so this many come to under 70 KB.
+ * How many containers, one inside the next, are opened on the C stack. One
+ * nested deeper than this is put aside and opened afterwards from the top, so
+ * the stack a call uses does not grow with the depth of the value.
+ *
+ * A level costs from 160 bytes of stack (an Array) to about 530 (a Hash
+ * reached through a key), and up to 880 where a subclass of Set has its own
+ * freeze called, measured on arm64. This many levels come to between 20 KB
+ * and 113 KB.
  */
 #define MAX_RECURSION 128
+
+/*
+ * The thread or fiber making the call may have less stack left than that. So
+ * at every level that is a multiple of this, Ruby is asked whether the stack
+ * is nearly used up, and if it is the container is put aside there instead.
+ * Ruby says so with about 16 KB still left, and this many levels use 7 KB at
+ * most. Must be a power of two.
+ */
+#define STACK_CHECK_EVERY 8
 
 /*
  * The record of what one call has opened lives on the C stack until it holds
@@ -19,15 +32,15 @@
 #define SEEN_INLINE_MAX 96
 
 static ID id_freeze;
-static ID id_compare_by_identity;
 static VALUE cData;
+static VALUE identity_hash;  /* empty, frozen and shareable; each record is a copy of it */
 
 struct walk {
     int trust_frozen;
     int recurse_into_structs;
     int seen_count;      /* objects in seen_inline; -1 until the record is first used */
     VALUE seen_table;    /* the identity Hash, once seen_inline is full */
-    VALUE deferred;      /* an Array of the containers put aside at MAX_RECURSION */
+    VALUE deferred;      /* an Array of the containers put aside to open later */
     VALUE seen_inline[SEEN_SLOTS];
 };
 
@@ -57,6 +70,10 @@ seen_slot(VALUE v)
  * C stack, which keeps each one alive and at its address. The identity Hash
  * does the same for its keys. Neither holds an address that could come to
  * mean a different object during the call.
+ *
+ * The identity Hash is made by copying identity_hash, which calls no method,
+ * and is then hidden. Code run by a freeze method during the call can neither
+ * find it through ObjectSpace nor change how it is made.
  */
 static int
 seen(struct walk *w, VALUE v)
@@ -64,9 +81,10 @@ seen(struct walk *w, VALUE v)
     unsigned i;
 
     if (w->seen_table != Qfalse) {
-        if (rb_hash_lookup2(w->seen_table, v, Qfalse) != Qfalse) return 1;
+        /* Storing a key that is already there leaves the size as it was. */
+        size_t before = RHASH_SIZE(w->seen_table);
         rb_hash_aset(w->seen_table, v, Qtrue);
-        return 0;
+        return RHASH_SIZE(w->seen_table) == before;
     }
 
     if (w->seen_count < 0) {
@@ -79,7 +97,7 @@ seen(struct walk *w, VALUE v)
     }
 
     if (w->seen_count == SEEN_INLINE_MAX) {
-        w->seen_table = rb_funcallv(rb_hash_new(), id_compare_by_identity, 0, 0);
+        w->seen_table = rb_obj_hide(rb_hash_dup(identity_hash));
         for (i = 0; i < SEEN_SLOTS; i++) {
             if (w->seen_inline[i]) rb_hash_aset(w->seen_table, w->seen_inline[i], Qtrue);
         }
@@ -94,7 +112,10 @@ seen(struct walk *w, VALUE v)
 
 /* ---- freezing one object ---- */
 
-/* Calls the object's own freeze. A BasicObject has none, and is frozen directly. */
+/*
+ * Calls the object's own freeze. An object that has none to call is frozen
+ * directly: a BasicObject, or one whose respond_to? turns freeze down.
+ */
 static void
 call_freeze(VALUE v)
 {
@@ -197,8 +218,13 @@ walk_into(struct walk *w, VALUE v, int depth)
     struct level level;
     long i, n;
 
-    if (depth > MAX_RECURSION) {
-        if (w->deferred == Qfalse) w->deferred = rb_ary_new();
+    if (depth > MAX_RECURSION || ((depth & (STACK_CHECK_EVERY - 1)) == 0 && ruby_stack_check())) {
+        /*
+         * Hidden: what comes out of this Array is taken to be a container,
+         * so code run by a freeze method must not be able to find it through
+         * ObjectSpace and put something else in.
+         */
+        if (w->deferred == Qfalse) w->deferred = rb_ary_hidden_new(0);
         rb_ary_push(w->deferred, v);
         return;
     }
@@ -257,7 +283,10 @@ visit(struct walk *w, VALUE v, int depth)
       case T_STRUCT:
         if (!frozen) call_freeze(v);
         if (!w->recurse_into_structs || !is_struct(v)) return;
-        /* A Data is always found frozen, so trust has no say over a struct. */
+        /*
+         * A Data is frozen when it is built, whatever it holds, so finding a
+         * struct frozen says nothing about its members: trust has no say here.
+         */
         if (!should_open(w, v, frozen, 0)) return;
         break;
 
@@ -265,8 +294,8 @@ visit(struct walk *w, VALUE v, int depth)
       case T_MODULE:
         return;
 
-      case T_OBJECT:
       case T_DATA:
+        /* A Set, or an instance of a subclass of Set, is always of this type. */
         if (is_set(v)) {
             if (!frozen) call_freeze(v);
             if (!should_open(w, v, frozen, w->trust_frozen)) return;
@@ -294,6 +323,8 @@ ff_deep_freeze(VALUE mod, VALUE value, VALUE trust_frozen, VALUE recurse_into_st
 {
     struct walk w;
 
+    (void)mod;
+
     w.trust_frozen = RTEST(trust_frozen);
     w.recurse_into_structs = RTEST(recurse_into_structs);
     w.seen_count = -1;
@@ -317,6 +348,8 @@ ff_deep_freeze(VALUE mod, VALUE value, VALUE trust_frozen, VALUE recurse_into_st
     return value;
 }
 
+void Init_freeze(void);
+
 void
 Init_freeze(void)
 {
@@ -325,10 +358,15 @@ Init_freeze(void)
     rb_ext_ractor_safe(true);
 
     id_freeze = rb_intern("freeze");
-    id_compare_by_identity = rb_intern("compare_by_identity");
 
     cData = rb_path2class("Data");
     rb_gc_register_mark_object(cData);
+
+    identity_hash = rb_funcallv(rb_hash_new(), rb_intern("compare_by_identity"), 0, 0);
+    Check_Type(identity_hash, T_HASH);
+    /* Every Ractor copies it, so it is made shareable, which freezes it too. */
+    identity_hash = rb_ractor_make_shareable(identity_hash);
+    rb_gc_register_mark_object(identity_hash);
 
     mFast = rb_define_module("Fast");
     mFreeze = rb_define_module_under(mFast, "Freeze");

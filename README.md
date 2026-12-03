@@ -75,7 +75,7 @@ Fast::Freeze.deep_freeze(list)                       # freezes what is inside
 inner.frozen?                                        # => true
 ```
 
-By default a frozen container is treated like any other and its contents are frozen too, so one that someone froze by hand without freezing its contents is frozen through. Pass `true` when every frozen container in the value is known to be frozen all the way down, such as one `deep_freeze` froze before: passing it again then costs one check.
+By default a frozen container is treated like any other and its contents are frozen too, so one that someone froze by hand without freezing its contents is frozen through. Pass `true` when every frozen container in the value is known to be frozen all the way down, such as a value an earlier `deep_freeze` returned: passing it again then costs one check. A call that raised does not count, because it can leave a container frozen with unfrozen things inside it.
 
 The option applies to an Array, a Hash and a Set. It does not apply to a `Data` or a `Struct` passed to `deep_freeze`, whose members are always frozen.
 
@@ -112,9 +112,10 @@ The two options are separate. With `trust_frozen: true` a frozen Array is passed
 - **Subclasses keep their own `freeze`.** A plain String, Array or Hash is frozen directly in C. A subclass of one, or an object with a singleton class, has its `freeze` method called.
 - **Shared objects cost once.** A container reached by many paths is looked inside at most twice, never once per path. The work grows with the size of the value, whatever it shares.
 - **Cycles end.** A value that holds itself is frozen and the call returns, with every combination of options.
-- **Any depth.** Nesting does not raise or overflow the stack, on a thread or on a fiber. Past 128 levels it keeps a list of the containers still to do and works through that, instead of going deeper on the stack.
-- **No allocation.** A call allocates no objects. The exceptions are rare: nesting past 128 levels, and a call that looks inside more than 96 containers or structs that were already frozen.
-- **Errors pass through.** If a `freeze` raises, the error reaches the caller. Whatever was frozen before it stays frozen.
+- **Any depth.** Nesting does not overflow the stack, on a thread or on a fiber. Past 128 levels, or sooner when little of the stack is left, it keeps a list of the containers still to do and works through that, instead of going deeper on the stack. What it cannot do with little stack left is call a `freeze` method: within about the last 16 KB of a stack Ruby raises `SystemStackError` on such a call. A Set, or a subclass of Array or Hash, has its `freeze` called, so a nest of those deep enough to get that close raises it.
+- **No allocation.** A call allocates no objects. The exceptions are rare: nesting past 128 levels, a call made with little of the stack left, and a call that looks inside more than 96 containers or structs that were already frozen.
+- **Errors pass through.** If a `freeze` raises, the error reaches the caller. Whatever was frozen before it stays frozen, which can leave a container frozen while something inside it is not. Freeze that value again without `trust_frozen: true`.
+- **Its own lists are out of reach.** What a call keeps for itself is hidden from `ObjectSpace`, so code that a `freeze` method runs cannot find it or change it.
 
 ## Speed
 

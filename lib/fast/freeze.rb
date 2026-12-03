@@ -32,7 +32,8 @@ module Fast
     #   walked too, whether or not it was found frozen.
     #
     # If a +freeze+ raises, the error is passed on and what was frozen before it
-    # stays frozen.
+    # stays frozen. A container can then be frozen while something inside it is
+    # not, so do not pass <tt>trust_frozen: true</tt> for that value afterwards.
     def self.deep_freeze(value, trust_frozen: false, recurse_into_structs: false)
       __deep_freeze__(value, trust_frozen, recurse_into_structs)
     end
