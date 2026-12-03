@@ -515,6 +515,143 @@ RSpec.describe Fast::Freeze do
     end
   end
 
+  describe "close to the end of the stack" do
+    # Array#inspect goes one level down the C stack for each Array it is
+    # inside, and raises SystemStackError when the stack runs out. A witness
+    # in every Array is asked to inspect itself on the way down, so its block
+    # runs with less and less stack left, the last times with next to none.
+    def descend(&block)
+      calls = [0]
+      witness = Class.new do
+        define_method(:inspect) do
+          block.call(calls[0] += 1)
+          ""
+        end
+      end.new
+      nest = 20_000.times.reduce([]) { |below, _| [witness, below] }
+
+      begin
+        nest.inspect
+      rescue SystemStackError
+        nil
+      end
+      calls[0]
+    end
+
+    # What happened to each call made with the least stack left: whether it
+    # froze the bottom of a value nested 100 deep, and what it allocated. The
+    # value is plain Hashes, which are frozen without a method call.
+    #
+    # Ruby raises SystemStackError when asked to call a method this close to
+    # the end, and the block calls several. That is passed over. What must
+    # not raise is a deep_freeze that has begun; the descent stops at the
+    # first that does, because Ruby does not survive many of them.
+    def calls_near_the_end
+      results = []
+      levels = descend { |_| nil }
+
+      descend do |level|
+        next if level <= levels - 150 || results.include?(:ran_off_the_stack)
+
+        freezing = false
+        begin
+          bottom = +"bottom"
+          value = 100.times.reduce(bottom) { |below, _| {}.compare_by_identity.tap { |hash| hash[below] = 1 } }
+          freezing = true
+          allocated = allocations { described_class.deep_freeze(value) }
+          freezing = false
+          results << [bottom.frozen?, allocated]
+        rescue SystemStackError
+          results << :ran_off_the_stack if freezing
+        end
+      end
+
+      results
+    end
+
+    # Where the stack ends does not depend on the collector, and going down
+    # 20,000 levels twice while every allocation collects would take minutes.
+    around do |example|
+      stressed = GC.stress
+      GC.stress = false
+      example.run
+    ensure
+      GC.stress = stressed
+    end
+
+    { "a thread" => ->(&work) { Thread.new(&work).value }, "a fiber" => ->(&work) { Fiber.new(&work).resume } }
+      .each do |where, run|
+        it "puts containers aside instead of running off the stack of #{where}" do
+          results = run.call { calls_near_the_end }
+
+          expect(results).not_to include(:ran_off_the_stack)
+          expect(results.map(&:first)).to all(be(true))
+          # A value nested 100 deep is frozen without allocating when there is
+          # stack to spare. The list of containers put aside is an allocation.
+          expect(results.last.last).to be > 0
+        end
+      end
+  end
+
+  describe "when a freeze method goes looking for what the call keeps" do
+    it "cannot find the list of containers put aside" do
+      bottom = +"bottom"
+      nested = {}.compare_by_identity
+      deep = 200.times.reduce(bottom) { |below, _| [below].tap { |array| nested[array] = true } }
+      found = nil
+      spy = Object.new
+      spy.define_singleton_method(:freeze) do
+        # An Array that holds one of the nested Arrays and is not one of them.
+        found = ObjectSpace.each_object(Array).any? do |array|
+          !nested.key?(array) && array.size == 1 && nested.key?(array[0])
+        end
+        super()
+      end
+
+      described_class.deep_freeze([deep, spy])
+
+      expect(found).to be(false)
+      expect(bottom).to be_frozen
+    end
+
+    it "cannot find the record of the frozen containers it has opened" do
+      strings = Array.new(200) { |i| +"string #{i}" }
+      containers = strings.map { |string| [string].freeze }
+      found = nil
+      spy = Object.new
+      spy.define_singleton_method(:freeze) do
+        found = ObjectSpace.each_object(Hash).any? { |hash| hash.compare_by_identity? && hash.key?(containers[0]) }
+        super()
+      end
+
+      described_class.deep_freeze([containers, spy, containers.reverse])
+
+      expect(found).to be(false)
+      expect(strings).to all(be_frozen)
+    end
+
+    it "keeps that record without calling a Hash method that can be redefined" do
+      strings = Array.new(200) { |i| +"string #{i}" }
+      containers = strings.map { |string| [string].freeze }
+      value = [containers, containers.reverse].freeze
+
+      called = false
+      original = Hash.instance_method(:compare_by_identity)
+      Hash.define_method(:compare_by_identity) do
+        called = true
+        original.bind_call(self)
+      end
+      begin
+        described_class.deep_freeze(value)
+      ensure
+        Hash.define_method(:compare_by_identity, original)
+      end
+
+      expect(called).to be(false)
+      expect(strings).to all(be_frozen)
+    end
+  end
+
   describe "under garbage collection" do
     it "freezes a shared, deep value while every allocation collects and moves objects" do
       pair = Data.define(:left, :right)
