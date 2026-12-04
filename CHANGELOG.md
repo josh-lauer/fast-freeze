@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 (2026-12-03)
+
+No change to what `deep_freeze` freezes or to its options.
+
+- A call that opens more than 96 already-frozen containers no longer pays about three times as much for each. The record of them is now a table of the gem's own that doubles as it fills, in place of a Ruby Hash.
+- A plain Set is frozen without a method call, as a plain String, Array and Hash already were. Freezing a Set is about a third faster, and a deep nest of plain Sets frozen with little stack left is put aside like any other container instead of raising `SystemStackError`. A subclass of Set, or a Set with a `freeze` of its own, still has it called.
+
 ## 0.2.1 (2026-12-03)
 
 No change to what `deep_freeze` freezes or to its options.

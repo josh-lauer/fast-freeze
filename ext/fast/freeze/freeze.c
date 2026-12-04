@@ -1,5 +1,4 @@
 #include <ruby.h>
-#include <ruby/ractor.h>
 #include <string.h>
 
 /*
@@ -24,23 +23,26 @@
 #define STACK_CHECK_EVERY 8
 
 /*
- * The record of what one call has opened lives on the C stack until it holds
- * SEEN_INLINE_MAX objects, then moves to an identity Hash. SEEN_SLOTS must be
- * a power of two.
+ * The record of what one call has opened is a table of object addresses. It
+ * starts on the C stack with 2**SEEN_BITS slots, and moves to a buffer twice
+ * the size each time it gets three quarters full.
  */
-#define SEEN_SLOTS 128
-#define SEEN_INLINE_MAX 96
+#define SEEN_BITS 7
+#define SEEN_SLOTS ((size_t)1 << SEEN_BITS)
 
 static ID id_freeze;
 static VALUE cData;
-static VALUE identity_hash;  /* empty, frozen and shareable; each record is a copy of it */
+static int set_freeze_is_kernels;  /* whether Set has no freeze of its own */
 
 struct walk {
     int trust_frozen;
     int recurse_into_structs;
-    int seen_count;      /* objects in seen_inline; -1 until the record is first used */
-    VALUE seen_table;    /* the identity Hash, once seen_inline is full */
-    VALUE deferred;      /* an Array of the containers put aside to open later */
+    size_t seen_count;            /* objects in the record */
+    size_t seen_slots;            /* slots the record has; 0 until it is first used */
+    int seen_bits;                /* seen_slots is 2**seen_bits */
+    VALUE *seen;                  /* the record: seen_inline, then the buffer */
+    volatile VALUE seen_buffer;   /* what the collector knows the buffer by; 0 while there is none */
+    VALUE deferred;               /* an Array of the containers put aside to open later */
     VALUE seen_inline[SEEN_SLOTS];
 };
 
@@ -53,59 +55,89 @@ static void visit(struct walk *w, VALUE v, int depth);
 
 /* ---- the record of what this call has opened ---- */
 
-static inline unsigned
-seen_slot(VALUE v)
+/*
+ * Where in a record of 2**bits slots to start looking for an object.
+ *
+ * Objects made one after another sit at evenly spaced addresses, and a slot
+ * taken from the address's own bits puts them in evenly spaced slots that
+ * run into each other as the record grows. Multiplying by this constant (2**64
+ * divided by the golden ratio) and keeping the top bits spreads them out.
+ */
+static inline size_t
+seen_slot(VALUE v, int bits)
 {
-    /* Objects are aligned, so the low bits of an address say nothing. */
-    size_t h = (size_t)v >> 3;
-    h ^= h >> 7;
-    h ^= h >> 14;
-    return (unsigned)(h & (SEEN_SLOTS - 1));
+    return (size_t)(((uint64_t)v * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - bits));
+}
+
+/*
+ * Moves the record to a buffer with twice the slots.
+ *
+ * The buffer comes from rb_alloc_tmp_buffer2, so the collector owns it: it is
+ * freed with the hidden object in seen_buffer, which is what happens when a
+ * freeze raises and the call never reaches its end. Nothing here can leak.
+ */
+static void
+seen_grow(struct walk *w)
+{
+    volatile VALUE buffer = 0;
+    int bits = w->seen_bits + 1;
+    size_t slots = w->seen_slots * 2;
+    VALUE *fresh = rb_alloc_tmp_buffer2(&buffer, (long)slots, sizeof(VALUE));
+    size_t i, j;
+
+    memset(fresh, 0, slots * sizeof(VALUE));
+
+    for (i = 0; i < w->seen_slots; i++) {
+        VALUE v = w->seen[i];
+
+        if (!v) continue;
+        for (j = seen_slot(v, bits); fresh[j]; j = (j + 1) & (slots - 1));
+        fresh[j] = v;
+    }
+
+    if (w->seen_buffer) rb_free_tmp_buffer(&w->seen_buffer);
+    w->seen_buffer = buffer;
+    w->seen = fresh;
+    w->seen_slots = slots;
+    w->seen_bits = bits;
 }
 
 /*
  * Records an object, and says whether it was recorded already.
  *
- * The objects in seen_inline are found by the garbage collector's scan of the
- * C stack, which keeps each one alive and at its address. The identity Hash
- * does the same for its keys. Neither holds an address that could come to
- * mean a different object during the call.
+ * The collector scans the C stack and a buffer of its own the same way:
+ * whatever looks like an object's address keeps that object alive and where
+ * it is. So no address in the record can come to mean a different object
+ * during the call, on the stack or in the buffer.
  *
- * The identity Hash is made by copying identity_hash, which calls no method,
- * and is then hidden. Code run by a freeze method during the call can neither
- * find it through ObjectSpace nor change how it is made.
+ * Neither is an object Ruby code can reach, so code run by a freeze method
+ * during the call cannot find the record or change it.
  */
 static int
 seen(struct walk *w, VALUE v)
 {
-    unsigned i;
+    size_t i, mask;
 
-    if (w->seen_table != Qfalse) {
-        /* Storing a key that is already there leaves the size as it was. */
-        size_t before = RHASH_SIZE(w->seen_table);
-        rb_hash_aset(w->seen_table, v, Qtrue);
-        return RHASH_SIZE(w->seen_table) == before;
-    }
-
-    if (w->seen_count < 0) {
+    if (w->seen_slots == 0) {
         memset(w->seen_inline, 0, sizeof(w->seen_inline));
-        w->seen_count = 0;
+        w->seen = w->seen_inline;
+        w->seen_slots = SEEN_SLOTS;
+        w->seen_bits = SEEN_BITS;
     }
 
-    for (i = seen_slot(v); w->seen_inline[i]; i = (i + 1) & (SEEN_SLOTS - 1)) {
-        if (w->seen_inline[i] == v) return 1;
+    mask = w->seen_slots - 1;
+    for (i = seen_slot(v, w->seen_bits); w->seen[i]; i = (i + 1) & mask) {
+        if (w->seen[i] == v) return 1;
     }
 
-    if (w->seen_count == SEEN_INLINE_MAX) {
-        w->seen_table = rb_obj_hide(rb_hash_dup(identity_hash));
-        for (i = 0; i < SEEN_SLOTS; i++) {
-            if (w->seen_inline[i]) rb_hash_aset(w->seen_table, w->seen_inline[i], Qtrue);
-        }
-        rb_hash_aset(w->seen_table, v, Qtrue);
-        return 0;
+    /* Never more than three quarters full, so a search always reaches an empty slot. */
+    if (w->seen_count == w->seen_slots / 4 * 3) {
+        seen_grow(w);
+        mask = w->seen_slots - 1;
+        for (i = seen_slot(v, w->seen_bits); w->seen[i]; i = (i + 1) & mask);
     }
 
-    w->seen_inline[i] = v;
+    w->seen[i] = v;
     w->seen_count++;
     return 0;
 }
@@ -123,7 +155,7 @@ call_freeze(VALUE v)
 }
 
 /*
- * A plain String, Array or Hash is frozen here without a method call. A
+ * A plain String, Array, Hash or Set is frozen here without a method call. A
  * subclass, or an object with a singleton class, has its own freeze called.
  */
 static void
@@ -144,6 +176,19 @@ static void
 freeze_hash(VALUE v)
 {
     if (RBASIC_CLASS(v) == rb_cHash) rb_hash_freeze(v);
+    else call_freeze(v);
+}
+
+/*
+ * Set has no function of its own to freeze one. On Ruby 4.0 it has no freeze
+ * method of its own either: Set#freeze is Kernel#freeze, which is
+ * rb_obj_freeze. That is checked when the gem loads, and where it does not
+ * hold every Set has its freeze called.
+ */
+static void
+freeze_set(VALUE v)
+{
+    if (set_freeze_is_kernels && RBASIC_CLASS(v) == rb_cSet) rb_obj_freeze(v);
     else call_freeze(v);
 }
 
@@ -297,7 +342,7 @@ visit(struct walk *w, VALUE v, int depth)
       case T_DATA:
         /* A Set, or an instance of a subclass of Set, is always of this type. */
         if (is_set(v)) {
-            if (!frozen) call_freeze(v);
+            if (!frozen) freeze_set(v);
             if (!should_open(w, v, frozen, w->trust_frozen)) return;
             break;
         }
@@ -327,8 +372,11 @@ ff_deep_freeze(VALUE mod, VALUE value, VALUE trust_frozen, VALUE recurse_into_st
 
     w.trust_frozen = RTEST(trust_frozen);
     w.recurse_into_structs = RTEST(recurse_into_structs);
-    w.seen_count = -1;
-    w.seen_table = Qfalse;
+    w.seen_count = 0;
+    w.seen_slots = 0;
+    w.seen_bits = 0;
+    w.seen = NULL;
+    w.seen_buffer = 0;
     w.deferred = Qfalse;
 
     if (!RB_SPECIAL_CONST_P(value) && RB_BUILTIN_TYPE(value) == T_STRUCT && is_struct(value)) {
@@ -345,6 +393,9 @@ ff_deep_freeze(VALUE mod, VALUE value, VALUE trust_frozen, VALUE recurse_into_st
         walk_into(&w, rb_ary_pop(w.deferred), 1);
     }
 
+    /* Hand the buffer back now, without waiting for the collector. */
+    if (w.seen_buffer) rb_free_tmp_buffer(&w.seen_buffer);
+
     return value;
 }
 
@@ -353,7 +404,7 @@ void Init_freeze(void);
 void
 Init_freeze(void)
 {
-    VALUE mFast, mFreeze;
+    VALUE mFast, mFreeze, freeze_method;
 
     rb_ext_ractor_safe(true);
 
@@ -362,11 +413,8 @@ Init_freeze(void)
     cData = rb_path2class("Data");
     rb_gc_register_mark_object(cData);
 
-    identity_hash = rb_funcallv(rb_hash_new(), rb_intern("compare_by_identity"), 0, 0);
-    Check_Type(identity_hash, T_HASH);
-    /* Every Ractor copies it, so it is made shareable, which freezes it too. */
-    identity_hash = rb_ractor_make_shareable(identity_hash);
-    rb_gc_register_mark_object(identity_hash);
+    freeze_method = rb_funcall(rb_cSet, rb_intern("instance_method"), 1, ID2SYM(id_freeze));
+    set_freeze_is_kernels = rb_funcall(freeze_method, rb_intern("owner"), 0) == rb_mKernel;
 
     mFast = rb_define_module("Fast");
     mFreeze = rb_define_module_under(mFast, "Freeze");

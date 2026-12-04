@@ -146,18 +146,20 @@ RSpec.describe Fast::Freeze do
       expect(default).not_to be_frozen
     end
 
-    it "calls the freeze of a subclass of String, Array or Hash" do
+    it "calls the freeze of a subclass of String, Array, Hash or Set" do
       string = Class.new(String).include(counting).new("text")
       array = Class.new(Array).include(counting).new([+"a"])
       hash = Class.new(Hash).include(counting).new
       hash["k"] = +"v"
+      set = Class.new(Set).include(counting).new([+"e"])
 
-      described_class.deep_freeze([string, array, hash])
+      described_class.deep_freeze([string, array, hash, set])
 
-      expect([string, array, hash].map { |object| object.freeze_calls[0] }).to eq([1, 1, 1])
-      expect([string, array, hash]).to all(be_frozen)
+      expect([string, array, hash, set].map { |object| object.freeze_calls[0] }).to eq([1, 1, 1, 1])
+      expect([string, array, hash, set]).to all(be_frozen)
       expect(array[0]).to be_frozen
       expect(hash["k"]).to be_frozen
+      expect(set.to_a).to all(be_frozen)
     end
 
     it "calls a freeze defined on one object alone" do
@@ -173,6 +175,21 @@ RSpec.describe Fast::Freeze do
       expect(calls).to eq(1)
       expect(value).to be_frozen
       expect(value[0]).to be_frozen
+    end
+
+    it "calls a freeze defined on one Set alone" do
+      calls = 0
+      value = Set[+"a"]
+      value.define_singleton_method(:freeze) do
+        calls += 1
+        super()
+      end
+
+      described_class.deep_freeze([value])
+
+      expect(calls).to eq(1)
+      expect(value).to be_frozen
+      expect(value.to_a).to all(be_frozen)
     end
 
     it "passes on an error raised by a freeze, leaving frozen what it had reached" do
@@ -402,6 +419,44 @@ RSpec.describe Fast::Freeze do
 
       expect(strings).to all(be_frozen)
     end
+
+    # The record doubles in size as it fills. Each frozen container here is
+    # reached three times and holds an object that counts its freeze calls
+    # and stays unfrozen, so a container opened twice shows as a count of 2.
+    # 20,000 containers make the record double eight times; 600 when every
+    # allocation collects, which is three times.
+    it "opens each frozen container once however large the record grows" do
+      counter = Class.new do
+        attr_reader :calls
+
+        def freeze
+          @calls = @calls.to_i + 1
+          self
+        end
+      end
+      counters = Array.new(GC_STRESS ? 600 : 20_000) { counter.new }
+      containers = counters.map { |object| [object].freeze }
+      value = [containers, containers.reverse, { "again" => containers }].freeze
+
+      described_class.deep_freeze(value)
+
+      expect(counters.map(&:calls).tally).to eq(1 => counters.size)
+    end
+
+    it "passes on an error raised after the record has grown, and works on the next call" do
+      strings = Array.new(300) { |i| +"string #{i}" }
+      refusing = Object.new
+      refusing.define_singleton_method(:freeze) { raise ArgumentError, "will not freeze" }
+      value = [strings.map { |string| [string].freeze }, refusing].freeze
+
+      expect { described_class.deep_freeze(value) }.to raise_error(ArgumentError, "will not freeze")
+      expect(strings).to all(be_frozen)
+
+      again = Array.new(300) { |i| +"again #{i}" }
+      described_class.deep_freeze(again.map { |string| [string].freeze }.freeze)
+
+      expect(again).to all(be_frozen)
+    end
   end
 
   describe "a value that holds itself" do
@@ -540,13 +595,14 @@ RSpec.describe Fast::Freeze do
 
     # What happened to each call made with the least stack left: whether it
     # froze the bottom of a value nested 100 deep, and what it allocated. The
-    # value is plain Hashes, which are frozen without a method call.
+    # block wraps one more container round what it is given. The containers
+    # are plain Hashes or plain Sets, which are frozen without a method call.
     #
     # Ruby raises SystemStackError when asked to call a method this close to
     # the end, and the block calls several. That is passed over. What must
     # not raise is a deep_freeze that has begun; the descent stops at the
     # first that does, because Ruby does not survive many of them.
-    def calls_near_the_end
+    def calls_near_the_end(&wrap)
       results = []
       levels = descend { |_| nil }
 
@@ -556,7 +612,7 @@ RSpec.describe Fast::Freeze do
         freezing = false
         begin
           bottom = +"bottom"
-          value = 100.times.reduce(bottom) { |below, _| {}.compare_by_identity.tap { |hash| hash[below] = 1 } }
+          value = 100.times.reduce(bottom) { |below, _| wrap.call(below) }
           freezing = true
           allocated = allocations { described_class.deep_freeze(value) }
           freezing = false
@@ -579,18 +635,23 @@ RSpec.describe Fast::Freeze do
       GC.stress = stressed
     end
 
-    { "a thread" => ->(&work) { Thread.new(&work).value }, "a fiber" => ->(&work) { Fiber.new(&work).resume } }
-      .each do |where, run|
-        it "puts containers aside instead of running off the stack of #{where}" do
-          results = run.call { calls_near_the_end }
+    stacks = { "a thread" => ->(&work) { Thread.new(&work).value }, "a fiber" => ->(&work) { Fiber.new(&work).resume } }
+    containers = {
+      "Hashes" => ->(below) { {}.compare_by_identity.tap { |hash| hash[below] = 1 } },
+      "Sets" => ->(below) { Set.new.compare_by_identity.add(below) }
+    }
 
-          expect(results).not_to include(:ran_off_the_stack)
-          expect(results.map(&:first)).to all(be(true))
-          # A value nested 100 deep is frozen without allocating when there is
-          # stack to spare. The list of containers put aside is an allocation.
-          expect(results.last.last).to be > 0
-        end
+    stacks.to_a.product(containers.to_a).each do |(where, run), (kind, wrap)|
+      it "puts #{kind} aside instead of running off the stack of #{where}" do
+        results = run.call { calls_near_the_end(&wrap) }
+
+        expect(results).not_to include(:ran_off_the_stack)
+        expect(results.map(&:first)).to all(be(true))
+        # A value nested 100 deep is frozen without allocating when there is
+        # stack to spare. The list of containers put aside is an allocation.
+        expect(results.last.last).to be > 0
       end
+    end
   end
 
   describe "when a freeze method goes looking for what the call keeps" do
