@@ -423,8 +423,8 @@ RSpec.describe Fast::Freeze do
     # The record doubles in size as it fills. Each frozen container here is
     # reached three times and holds an object that counts its freeze calls
     # and stays unfrozen, so a container opened twice shows as a count of 2.
-    # 20,000 containers take the record through eight sizes; 600 when every
-    # allocation collects, which is four.
+    # 20,000 containers make the record double eight times; 600 when every
+    # allocation collects, which is three times.
     it "opens each frozen container once however large the record grows" do
       counter = Class.new do
         attr_reader :calls
